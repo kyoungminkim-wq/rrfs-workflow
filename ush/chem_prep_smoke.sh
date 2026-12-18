@@ -4,6 +4,7 @@
 # (e.g. ncrcat), so leftovers from a previous run would sneak into this cycle
 rm -f "${UMBRELLA_PREP_CHEM_DATA}"/smoke.init*nc
 rm -f "${DATA}"/smoke.init.retro.*.nc "${DATA}"/bb_pt.stack_groups.init.nc
+rm -f "${DATA}"/smoke.init.nc "${DATA}"/smoke.init.ecoregion.tmp.nc  
 
 # RAVE_INPUT is provided by the job card directly
 ECO_INPUTDIR=${CHEM_INPUT}/aux/ecoregion/raw/
@@ -51,7 +52,7 @@ done
 # 2) If FIRE_DATASET is NGFS we need to merge 5-min GOES NGFS data into hourly, else 
 #    we just go to the vectorization step.
 if [[ "${FIRE_DATASET}" == "NGFS" ]]; then
-    
+
     # Check whether FIRE_INPUT has two directories:
     read -r -a fire_paths <<< "${FIRE_INPUT}"
     if (( ${#fire_paths[@]} == 2 )); then
@@ -63,11 +64,11 @@ if [[ "${FIRE_DATASET}" == "NGFS" ]]; then
         echo "Expected 2 paths defined in FIRE_INPUT, found \"${FIRE_INPUT}\""
         echo "Aborting..."; exit 1
     fi
-    
+
     NGFS_PROCESSING_STEP_MINUTES=60 # hardcoded to create files every 1 hour
     export NGFS_OUTPUT=$PWD
     export NGFS_DIR="${NGFS_PROCESSOR_DIR}"
-    
+
     # Process hourly files
     MAX_PARALLEL=13; nrun=0
     for DATE in "${DATES[@]}"; do
@@ -83,7 +84,7 @@ if [[ "${FIRE_DATASET}" == "NGFS" ]]; then
             wait
         fi
     done
-    
+
     wait # wait for any remaining processes to finish
     # overwrite the FIRE_INPUT variable
     export FIRE_INPUT="${NGFS_OUTPUT}"
@@ -130,18 +131,76 @@ if (( nfiles != FCST_LENGTH + 1 )); then
     echo "FATAL: expected $(( FCST_LENGTH + 1 )) smoke.init.retro files, found ${nfiles}"; exit 1
 fi
 
+# 5) Prepare the auxiliary smoke.init.nc with ecoregion_ID only.
+#    ECO_FILE may point to an existing ecoregion file on this MPAS mesh.
+#    If it is missing, ECO_SCRIPT must point to the original regridding Python
+#    processor that supports the positional ECOREGION interface below.
+#    SCRIPT is the fire vectorizer and is not used for ecoregion regridding.
+ECO_FILE="${ECO_FILE:-${CHEM_INPUT}/aux/ecoregion/processed/ecoregions_${MESH_NAME}_mpas.nc}"
+if [[ ! -r "${ECO_FILE}" ]]; then
+    if [[ ! -r "${ECO_INPUTDIR}/veg_map.nc" ]]; then
+        echo "FATAL: neither ${ECO_FILE} nor ${ECO_INPUTDIR}/veg_map.nc is available"
+        exit 1
+    fi
+    if [[ -z "${ECO_SCRIPT:-}" ]] || [[ ! -r "${ECO_SCRIPT}" ]]; then
+        echo "FATAL: set ECO_FILE to the mapped ecoregion file, or ECO_SCRIPT to the ECOREGION regridding processor"
+        exit 1
+    fi
+    echo "Regridding ECO_REGION"
+    ${SRUN_PYTHON} "${ECO_SCRIPT}" \
+        "ECOREGION" \
+        "${DATA}" \
+        "${ECO_INPUTDIR}" \
+        "${ECO_OUTPUTDIR}" \
+        "${INTERP_WEIGHTS_DIR}" \
+        "${YYYY}${MM}${DD}${HH}" || exit 1
+
+    # The existing ECOREGION processor writes this mesh-specific filename.
+    ECO_FILE="${ECO_OUTPUTDIR}/ecoregions_${MESH_NAME}_mpas.nc"
+fi
+if [[ ! -r "${ECO_FILE}" ]]; then
+    echo "FATAL: ecoregion regridding did not produce ${ECO_FILE}"
+    exit 1
+fi
+
+SMOKE_AUX_FILE="${RAVE_OUTPUTDIR}/smoke.init.nc"
+SMOKE_AUX_TMP="${RAVE_OUTPUTDIR}/smoke.init.ecoregion.tmp.nc"
+SMOKE_INIT_FILE="${DATA}/init.nc"
+if [[ ! -r "${SMOKE_INIT_FILE}" ]]; then
+    echo "FATAL: ${SMOKE_INIT_FILE} is required for the smoke.init.nc initialization time"
+    exit 1
+fi
+
+echo "Creating ${SMOKE_AUX_FILE} with ecoregion_ID"
+# Keep only ecoregion_ID. If the source has Time records, use the first one.
+ECO_HEADER=$(ncdump -h "${ECO_FILE}") || exit 1
+if printf '%s\n' "${ECO_HEADER}" | grep -Eq '^[[:space:]]*Time[[:space:]]*='; then
+    ncks -O -C -d Time,0,0 -v ecoregion_ID \
+        "${ECO_FILE}" "${SMOKE_AUX_TMP}" || exit 1
+    # The registry defines ecoregion_ID on nCells only.
+    ncwa -O -C -a Time -v ecoregion_ID \
+        "${SMOKE_AUX_TMP}" "${SMOKE_AUX_TMP}" || exit 1
+else
+    ncks -O -C -v ecoregion_ID \
+        "${ECO_FILE}" "${SMOKE_AUX_TMP}" || exit 1
+fi
+# Copy the initialization timestamp without adding Time to ecoregion_ID.
+ncks -A -C -v xtime "${SMOKE_INIT_FILE}" "${SMOKE_AUX_TMP}" || exit 1
+ncap2 -O -s 'ecoregion_ID=int(ecoregion_ID)' \
+    "${SMOKE_AUX_TMP}" "${SMOKE_AUX_TMP}" || exit 1
+ncatted -O -a _FillValue,ecoregion_ID,o,i,-1 \
+    "${SMOKE_AUX_TMP}" || exit 1
+ncks -O --mk_rec_dmn Time "${SMOKE_AUX_TMP}" "${SMOKE_AUX_TMP}" || exit 1
+ncks -O -6 "${SMOKE_AUX_TMP}" "${SMOKE_AUX_TMP}" || exit 1
+mv "${SMOKE_AUX_TMP}" "${SMOKE_AUX_FILE}" || exit 1
+
 # Move the bb_pt.stack_groups.init.nc and smoke files to the main directory:
 mv ${DATA}/bb_pt.stack_groups.init.nc   ${UMBRELLA_PREP_CHEM_DATA}
 mv ${DATA}/smoke.init*.nc               ${UMBRELLA_PREP_CHEM_DATA}
 
-# In the future we need to add exceptions to support HWP modulated emissions.
-# One option is to include that treatment within the python vectorization code that can produce
-# a single smoke.init.nc file with the variables needed already calculated.
-# Below we are keeping the old treatment commented out just for reference.
-# For now let's just exit
+# Historical HWP, precipitation, and fire age preparation remain deferred.
+# Keep the previous implementation below as a commented reference.
 exit 0
-
-
 
 # # Loop through the hours and link the files so they have the correct filename and variable names 
 # # TODO - Update variable names via outside script or within regrid.py -- mapping table?
